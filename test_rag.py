@@ -9,7 +9,7 @@ import numpy as np
 from corpus import AS_OF, build
 
 # Separately authored after the first failure review and without reading the
-# field rules. No rule or score change was made after seeing the results.
+# field rules. The separate event-timing patch preserves these original counts.
 # Repeating 20 phrasings across 12 markets does not produce 240 intents.
 HELD_OUT_SUPPORTED = (
     ('How many cartons have to go in a single order?', 'sealed cartons'),
@@ -34,6 +34,29 @@ HELD_OUT_MISSING = (
     'How much will you charge me for cancelling the order?',
     'Can I extend my replacement parts warranty?',
     'How much do I need to spend to qualify for a volume rebate?',
+)
+
+
+# Separate writer, six adjacent events. Now regression cases, not fresh evidence.
+EVENT_PAIRS = (
+    ('Standard delivery takes',
+     'How many business days does a standard shipment take to reach our dock once it leaves the warehouse?',
+     'How many business days does it take for a standard shipment to leave the warehouse once we place the order?'),
+    ('Billing disputes must',
+     'After we receive an invoice, how long do we have to file a billing dispute?',
+     'After we file a billing dispute, how long does the supplier have to resolve it?'),
+    ('Unopened merchandise',
+     'How soon after delivery do I need to return an unopened item to get a credit?',
+     'How soon after I return an unopened item will the credit show up on my account?'),
+    ('Transit damage must',
+     'If a shipment arrives damaged, how soon must I report the damage and send photos?',
+     'If a shipment arrives damaged, how soon will I get a replacement after I report the damage and send photos?'),
+    ('Wholesale order cancellation',
+     'Once a wholesale order is confirmed, how much time do I have to cancel it?',
+     'Once I cancel a confirmed wholesale order, how much time will it take to get my money back?'),
+    ('Replacement parts carry',
+     'How many months after delivery does the warranty on a replacement part expire?',
+     'How many months after delivery do I have to register a replacement part for warranty coverage?'),
 )
 
 
@@ -222,6 +245,47 @@ class StudyTests(unittest.TestCase):
             self.assertEqual(result["reason"], "unsupported_request")
             self.assertIsNone(result["citation"])
             self.assertIsNone(result["answer"])
+
+    def test_refund_clock_is_not_a_cancellation_window(self):
+        # A real review failure at a retrieval score of about 0.858.
+        scope = "Amber Plus / "
+        for text in ("When will I receive my refund after I cancel a wholesale order?",
+                     "How many days until my billing dispute is resolved?",
+                     "What is the deadline to activate a warranty on spare parts?",
+                     "How long after payment until I receive a reimbursement?"):
+            with self.subTest(text=text):
+                held = rag.ask(self.model, 0, scope + text)
+                self.assertEqual(held["reason"], "unsupported_request")
+                self.assertIsNone(held["citation"])
+                self.assertIsNone(held["answer"])
+
+    def test_adjacent_events_on_identical_contracts(self):
+        scopes = sorted({q.query.split(" / ")[0] for q in self.cases["test"]})
+        sources = {r.source: r for r in self.allowed}
+        self.assertEqual((len(scopes), len(EVENT_PAIRS)), (12, 6))
+        for available in (True, False):
+            queries, labels = [], []
+            for prefix, supported, unavailable in EVENT_PAIRS:
+                for scope in scopes:
+                    key, = [r.source for r in self.allowed if r.text.startswith(prefix)
+                            and scope == f"{r.market} {r.tier}"]
+                    queries.append(scope + " / " + (supported if available else unavailable))
+                    labels.append(key if available else None)
+            rows = rag.candidates(self.model, self.index, queries)
+            totals = [[0, 0, 0], [0, 0, 0]]
+            for query, row, gold in zip(queries, rows, labels, strict=True):
+                self.assertEqual(row["query"], query)
+                before = rag.answer(row, self.threshold)
+                after = rag.checked_answer(row, self.threshold, sources, AS_OF)
+                for counts, result in zip(totals, (before, after), strict=True):
+                    key = result["citation"]
+                    counts[2 if key is None else int(key != gold)] += 1
+                    if key is not None:
+                        self.assertEqual(result["answer"], sources[key].text)
+                if not available:
+                    self.assertIsNone(after["citation"], query)
+            expected = [[48, 0, 24], [48, 0, 24]] if available else [[0, 47, 25], [0, 0, 72]]
+            self.assertEqual(totals, expected)
 
     def test_accurate_quote_can_still_be_off_topic(self):
         sources = {r.source: r for r in self.allowed}
