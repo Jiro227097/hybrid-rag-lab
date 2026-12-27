@@ -4,8 +4,37 @@ from itertools import combinations
 import unittest
 
 import rag
+import grounding
 import numpy as np
 from corpus import AS_OF, build
+
+# Separately authored after the first failure review and without reading the
+# field rules. No rule or score change was made after seeing the results.
+# Repeating 20 phrasings across 12 markets does not produce 240 intents.
+HELD_OUT_SUPPORTED = (
+    ('How many cartons have to go in a single order?', 'sealed cartons'),
+    ('After dispatch how many business days does transit normally take?', 'standard delivery'),
+    ('Is there a minimum subtotal for free delivery?', 'free freight'),
+    ('How many calendar days do we have to pay after invoicing?', 'payment is due'),
+    ('Can you give me the deadline for filing a billing dispute?', 'billing disputes'),
+    ('How long after delivery may I return an unopened order?', 'returned for credit'),
+    ('How many hours after receipt can I report freight damage?', 'transit damage'),
+    ('When is the latest time for cancelling a confirmed wholesale order?', 'order cancellation'),
+    ('What is the warranty period on a replacement part?', 'replacement parts'),
+    ('When is the annual volume rebate paid out?', 'annual volume'),
+)
+HELD_OUT_MISSING = (
+    'How much does an additional carton cost?',
+    'Does standard delivery include insurance?',
+    'Who pays the tax on a free freight order?',
+    'Which bank handles invoice payments?',
+    'What documents are required to challenge a disputed invoice?',
+    'What is the restocking charge on returned merchandise?',
+    'Where do we upload photos for goods damaged in transit?',
+    'How much will you charge me for cancelling the order?',
+    'Can I extend my replacement parts warranty?',
+    'How much do I need to spend to qualify for a volume rebate?',
+)
 
 
 class StudyTests(unittest.TestCase):
@@ -124,6 +153,121 @@ class StudyTests(unittest.TestCase):
         self.assertEqual(self.threshold, .15)
         self.assertEqual(self.report["selected"]["right"], 96)
         self.assertEqual(self.report["selected"]["errors_by_kind"], {"two_rules": 12})
+
+    def test_attribute_ablation_on_identical_candidates(self):
+        report, trace = rag.attribute_suite(self.model, self.threshold)
+        self.assertEqual(len(trace), 300)
+        self.assertEqual(len({r["query"] for r in trace}), len(trace))
+        for key, n, metric, counts in [
+            ("supported", 120, "correct", [96, 12, 96]),
+            ("outside", 60, "wrong", [12, 0, 0]),
+            ("missing", 120, "wrong", [56, 24, 0]),
+        ]:
+            for policy, expected in zip(("baseline", "strict_score", "checked"), counts):
+                with self.subTest(group=key, policy=policy):
+                    self.assertEqual(sum(report[key][policy].values()), n)
+                    self.assertEqual(report[key][policy][metric], expected)
+        for row in trace:
+            if row["checked"]["citation"] is not None:
+                self.assertEqual(row["check"], "supported")
+                self.assertEqual(row["checked"]["citation"], row["gold"])
+                self.assertEqual(row["checked"]["answer"], row["baseline"]["answer"])
+
+    def test_held_out_paraphrases_without_tuning(self):
+        """The same retrieved rows go through both policies. Gold is scoring-only."""
+        known = {c.query.split(" / ")[1].casefold() for group in self.cases.values() for c in group}
+        known.update(q.casefold() for q in rag.MISSING_ATTRIBUTES)
+        scopes = sorted({c.query.split(" / ")[0] for c in self.cases["test"]})
+        sources = {row.source: row for row in self.allowed}
+        self.assertEqual(len(scopes), 12)
+        expected = {
+            "supported": {"baseline": [94, 0, 26], "checked": [94, 0, 26]},
+            "missing": {"baseline": [0, 60, 60], "checked": [0, 0, 120]},
+        }
+        groups = {"supported": HELD_OUT_SUPPORTED, "missing": [(q, None) for q in HELD_OUT_MISSING]}
+        for group, templates in groups.items():
+            queries, labels = [], []
+            for text, anchor in templates:
+                self.assertNotIn(text.casefold(), known)
+                known.add(text.casefold())
+                for scope in scopes:
+                    hits = [r.source for r in self.allowed if anchor and anchor in r.text.lower()
+                            and scope == f"{r.market} {r.tier}"]
+                    self.assertEqual(len(hits), int(anchor is not None))
+                    queries.append(f"{scope} / {text}")
+                    labels.append(hits[0] if hits else None)
+            self.assertEqual(len(queries), 120)
+            rows = rag.candidates(self.model, self.index, queries)
+            totals = {"baseline": [0, 0, 0], "checked": [0, 0, 0]}
+            for query, row, gold in zip(queries, rows, labels, strict=True):
+                self.assertEqual(query, row["query"])
+                before = rag.answer(row, self.threshold)
+                after = rag.checked_answer(row, self.threshold, sources, AS_OF)
+                for policy, result in [("baseline", before), ("checked", after)]:
+                    key = result["citation"]
+                    if key is not None:
+                        self.assertEqual(result["answer"], sources[key].text)
+                    # Columns are correct, wrong, held.
+                    totals[policy][2 if key is None else int(key != gold)] += 1
+            self.assertEqual(totals, expected[group])
+
+    def test_wrong_attribute_fails_even_with_high_score(self):
+        for body in ("What does it cost to cancel a wholesale order?",
+                     "Who handles replacement parts under warranty?",
+                     "How long to challenge a bill and cancel an order?"):
+            query = "Amber Plus / " + body
+            pred = rag.candidates(self.model, self.index, [query])[0]
+            self.assertIsNotNone(rag.answer(pred, self.threshold)["citation"])
+            result = rag.ask(self.model, 0, query)
+            self.assertEqual(result["reason"], "unsupported_request")
+            self.assertIsNone(result["citation"])
+            self.assertIsNone(result["answer"])
+
+    def test_accurate_quote_can_still_be_off_topic(self):
+        sources = {r.source: r for r in self.allowed}
+        query = "Amber Plus / How long can I cancel my order?"
+        result = rag.ask(self.model, self.threshold, query)
+        self.assertIn("16 hours", result["answer"])
+        row = dict(proposed=result["citation"], quote=result["answer"],
+                   query="Amber Plus / How long are replacement parts covered?", score=.99)
+        checked = rag.checked_answer(row, self.threshold, sources, AS_OF)
+        self.assertEqual(checked["reason"], "attribute_mismatch")
+        self.assertIsNone(checked["answer"])
+        row.update(query=query, quote="No cancellation fee.")
+        self.assertEqual(grounding.check(row, sources, AS_OF), "invalid_evidence")
+        row.update(quote=result["answer"])
+        self.assertEqual(grounding.check(row, sources, date(2025, 1, 1)), "invalid_evidence")
+
+    def test_as_of_changes_both_source_and_value(self):
+        question = "Amber Plus / At what subtotal does freight become free?"
+        dated = question[:-1] + " on 2026-01-01?"
+        first = rag.ask(self.model, self.threshold, dated)
+        second = rag.ask(self.model, self.threshold, question)
+        self.assertEqual(first["as_of"], "2026-01-01")
+        self.assertIn("10 credits", first["answer"])
+        self.assertIn("-r1#", first["citation"])
+        self.assertIn("27 credits", second["answer"])
+        self.assertIn("-r2#", second["citation"])
+        self.assertEqual(first, rag.ask(self.model, self.threshold, question, "2026-01-01"))
+        self.assertEqual(first, rag.ask(self.model, self.threshold, dated, date(2026, 1, 1)))
+
+    def test_conflicting_invalid_and_out_of_range_dates_hold(self):
+        question = "Amber Plus / At what subtotal does freight become free "
+        for end, option, reason in [
+            ("on 2026-01-01?", "2026-07-01", "conflicting_date"),
+            ("on 2026-01-01 or 2026-10-01?", None, "ambiguous_date"),
+            ("on 2026-02-30?", None, "invalid_date"),
+            ("on 2026-1-2?", None, "unsupported_date"),
+            ("in 2025?", None, "unsupported_date"),
+            ("today?", None, "unsupported_date"),
+            ("on 2027-04-01?", None, "no_version"),
+            ("?", "bad", "invalid_date"),
+        ]:
+            with self.subTest(suffix=end):
+                result = rag.ask(self.model, self.threshold, question + end, option)
+                self.assertEqual(result["reason"], reason)
+                self.assertIsNone(result["answer"])
+                self.assertIsNone(result["citation"])
 
 
 class EvidenceSetTests(unittest.TestCase):
