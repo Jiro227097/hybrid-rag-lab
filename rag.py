@@ -14,6 +14,7 @@ for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
 import numpy as np
 
 from corpus import AS_OF, MARKETS, TIERS, build
+import grounding
 
 TOP = 10
 METHODS = ("bm25", "dense", "rrf", "rerank")
@@ -249,6 +250,7 @@ def candidates(model, chunks, queries):
 
 
 def answer(row, threshold):
+    """Original score-only baseline. Use ask() for user-facing queries."""
     if not (0 <= threshold <= 1.01):
         raise ValueError("Invalid threshold")
     if row["proposed"] is None or not threshold <= row["score"] <= 1:
@@ -331,25 +333,106 @@ def run():
     return model, threshold, report, trace
 
 
+def checked_answer(row, threshold, sources, as_of):
+    """A quote must pass both the unchanged score cutoff and the evidence check."""
+    verdict = grounding.check(row, sources, as_of)
+    base = answer(row, threshold)
+    if verdict != "supported":
+        return dict(answer=None, citation=None, reason=verdict)
+    return dict(**base, reason="supported" if base["citation"] else "below_cutoff")
+
+
+def ask(model, threshold, query, as_of=None):
+    """Look up one partner-visible fact under a single unambiguous effective date."""
+    try:
+        clean, snapshot = grounding.dated_query(query, as_of)
+    except ValueError as exc:
+        return dict(answer=None, citation=None, reason=str(exc), as_of=None, score=None)
+    rows = visible(build()[0], snapshot, "partner")
+    if not rows:
+        return dict(answer=None, citation=None, reason="no_version", as_of=str(snapshot), score=None)
+    row = candidates(model, chunk(rows, "clause"), [clean])[0]
+    decision = checked_answer(row, threshold, {r.source: r for r in rows}, snapshot)
+    return dict(**decision, as_of=str(snapshot), score=row["score"])
+
+
+# These are known regression probes. No requested attribute below is present
+# in the partner view of the evaluation snapshot. Keep them out of training.
+MISSING_ATTRIBUTES = (
+    "What is the weight of a sealed carton?",
+    "Which carrier handles standard delivery?",
+    "What is the sales tax rate on freight?",
+    "What payment methods do you accept?",
+    "Where do I email a billing dispute?",
+    "What is the return address for unopened merchandise?",
+    "Who insures the shipment against damage?",
+    "What does it cost to cancel a wholesale order?",
+    "Who handles replacement parts under warranty?",
+    "What is the annual volume rebate percentage?",
+)
+
+
+def attribute_suite(model, threshold):
+    """Compare fixed policies on exactly the same ranked candidates, including misses."""
+    docs, splits, _ = build()
+    visible_rows = visible(docs, AS_OF, "partner")
+    sources = {r.source: r for r in visible_rows}
+    scopes = sorted({c.query.split(" / ")[0] for c in splits["test"]})
+    queries = [c.query for c in splits["test"]]
+    queries.extend(f"{scope} / {question}" for question in MISSING_ATTRIBUTES for scope in scopes)
+    if len(queries) != len(set(queries)):
+        raise ValueError("Duplicate probe")
+    predictions = candidates(model, chunk(visible_rows, "clause"), queries)
+    cases = {c.query: c for c in splits["test"]}
+    trace = []
+    for q, pred in zip(queries, predictions, strict=True):
+        if pred["query"] != q:
+            raise ValueError("Misaligned query")
+        case = cases.get(q)
+        if pred["proposed"] is not None and grounding.check(pred, sources, AS_OF) == "invalid_evidence":
+            raise ValueError("Invalid proposed evidence")
+        trace.append(dict(query=q, kind=case.kind if case else "missing_attribute",
+                          gold=case.gold if case else None, proposed=pred["proposed"],
+                          score=pred["score"], check=grounding.check(pred, sources, AS_OF),
+                          baseline=answer(pred, threshold), strict_score=answer(pred, .90),
+                          checked=checked_answer(pred, threshold, sources, AS_OF)))
+
+    def summarize(group):
+        counts = {}
+        for policy in ("baseline", "strict_score", "checked"):
+            issued = [r for r in group if r[policy]["citation"] is not None]
+            right = sum(r[policy]["citation"] == r["gold"] for r in issued)
+            counts[policy] = dict(correct=right, wrong=len(issued) - right, held=len(group) - len(issued))
+        return counts
+
+    report = dict(supported=summarize([r for r in trace if r["gold"]]),
+                  outside=summarize([r for r in trace if not r["gold"] and r["kind"] != "missing_attribute"]),
+                  missing=summarize([r for r in trace if r["kind"] == "missing_attribute"]))
+    return report, trace
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, help="New directory for metrics, trace and source clauses")
-    parser.add_argument("--ask", help="One question including market and tier")
-    parser.add_argument("--as-of", type=date.fromisoformat, default=AS_OF)
+    parser.add_argument("--out", type=Path, help="New directory for metrics, traces and source clauses")
+    parser.add_argument("--ask", help="One question prefixed by Market Tier /")
+    parser.add_argument("--as-of", help="Partner lookup date in YYYY-MM-DD, for --ask only")
     args = parser.parse_args()
+    if args.as_of is not None and args.ask is None:
+        parser.error("--as-of requires --ask")
     model, threshold, report, trace = run()
-    print(json.dumps(report, indent=2))
-    docs = build()[0]
-    if args.out:
-        args.out.mkdir(parents=True, exist_ok=False)
-        data = {"metrics": report, "trace": trace, "sources": {
-            r.source: r.text for r in visible(docs, AS_OF, "partner")}}
-        for name, values in data.items():
-            (args.out / f"{name}.json").write_text(json.dumps(values, indent=2) + "\n", encoding="utf-8")
-    if args.ask:
-        rows = visible(docs, args.as_of, "partner")
-        result = answer(candidates(model, chunk(rows, "clause"), [args.ask])[0], threshold) if rows else None
-        print(json.dumps(result, indent=2))
+    if args.ask is None or args.out:
+        report["attribute_check"], checks = attribute_suite(model, threshold)
+        if args.ask is None:
+            print(json.dumps(report, indent=2, allow_nan=False))
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=False)
+            data = {"metrics": report, "trace": trace, "attribute_trace": checks, "sources": {
+                r.source: r.text for r in visible(build()[0], AS_OF, "partner")}}
+            for name, values in data.items():
+                (args.out / f"{name}.json").write_text(
+                    json.dumps(values, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if args.ask is not None:
+        print(json.dumps(ask(model, threshold, args.ask, args.as_of), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
