@@ -50,7 +50,7 @@ FIELDS = {
     "freight_threshold": (r"free (?:freight|shipping|delivery)|(?:freight|shipping|delivery) "
                           r"(?:is|becomes?|be) free|waive delivery charges|shipping charges disappear",
                           r"free freight .*subtotal must reach \d+ credits", "threshold"),
-    "delivery_time": (r"regular (?:freight|shipping|delivery)|standard (?:freight|shipping|delivery)|"
+    "delivery_time": (r"regular (?:freight|shipping|delivery)|standard (?:freight|shipping|shipment|delivery)|"
                       r"transit time|arriv\w*|dispatch",
                       r"standard delivery takes \d+ business days", "time"),
     "payment_due": (r"pay(?:ment|ing)?|settle\w*|invoice due|bill due",
@@ -81,6 +81,33 @@ def contains(pattern, text):
     return re.search(r"\b(?:" + pattern + r")\b", text) is not None
 
 
+# A timeframe for submitting an action says nothing about the downstream
+# event. Refuse a second event even if the sentence mentions a known topic.
+FOLLOW_UP = (
+    r"refund\w*|reimburs\w*|money back|payback|repay\w*|reversal\w*|"
+    r"resolv\w*|resolution\w*|decision\w*|respond\w*|response\w*|answer\w*|"
+    r"investigat\w*|approv\w*|authori[sz]\w*|inspect\w*|process\w*|acknowledg\w*|"
+    r"regist\w*|activat\w*|enrol\w*|renew\w*|sign up|apply|application|extend\w*|"
+    r"compensat\w*|repair\w*|corrected|revised|reissu\w*|remind\w*|expedit\w*|"
+    r"hear back|reply|status|pick[ -]?up|collect\w*|replace[ds]?|reship\w*"
+)
+
+# Require evidence that the requested clock belongs to the stated action.
+# Unrecognized timing requests are deferred, even if that lowers recall.
+CLOCK = {
+    "delivery_time": r"arriv\w*|transit|reach\w*|duration|delivered|(?:shipping|delivery) take",
+    "payment_due": r"pay|settle\w*|due|deadline",
+    "dispute_window": r"submit\w*|fil(?:e|ing)|rais\w*|challeng\w*|report\w*|deadline|to dispute",
+    "return_window": (r"return window|send back|go back|(?:can|may|must|could|should) "
+                      r"(?:i|we|partners?) (?:still )?return|to return|deadline"),
+    "damage_window": r"report\w*|flag\w*|notif\w*|submit\w*|deadline",
+    "cancellation_window": (r"call off|(?:can|may|must|could|should) (?:i|we|partners?) "
+                            r"(?:still )?cancel|(?:to|for) cancel\w*|cancellation window|deadline"),
+    "warranty_period": r"cover\w*|last\w*|expire\w*|run out|duration|period|valid",
+    "rebate_date": r"post\w*|credit\w*|paid|receive\w*|get|appear\w*",
+}
+
+
 def requested_field(query):
     """A conservative single-field parser. Unsupported requests go to review."""
     text = query.partition("/")[2].strip().lower().rstrip("?.!")
@@ -100,7 +127,15 @@ def requested_field(query):
         return None
     hits = [key for key, (topic, _, kind) in FIELDS.items()
             if kind == family and contains(topic, text)]
-    return hits[0] if len(hits) == 1 else None
+    if len(hits) != 1:
+        return None
+    field = hits[0]
+    if family == "time":
+        if contains(FOLLOW_UP, text) or not contains(CLOCK[field], text):
+            return None
+        if field != "rebate_date" and contains(r"credited|credit issued|issue credit|credit note", text):
+            return None
+    return field
 
 
 def evidence_field(text):
